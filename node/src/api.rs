@@ -3215,11 +3215,22 @@ pub(crate) fn status_healthy(facts: HealthFacts) -> bool {
     up && can_finalize && admitted && turns_finalize && committee_agrees
 }
 
+/// `/status` and `/health`. A liveness probe must answer while a finalized
+/// turn holds the state write lock or a block insert holds the lace lock, so
+/// this reads the state through [`NodeState::status_snapshot`] and the lace
+/// through [`NodeState::lace_counts`], and runs its redb reads off the async
+/// workers.
 async fn get_status(State(state): State<NodeState>) -> Json<StatusResponse> {
-    // Read the real blocklace DAG state first (separate lock).
-    let blocklace = state.blocklace().await;
+    let snapshot = match state.status_snapshot() {
+        Some(snapshot) => snapshot,
+        None => crate::state::StatusSnapshot::of(&*state.read().await),
+    };
+    let blocklace = snapshot.blocklace.clone();
     let (dag_height, block_count, consensus_live) = match &blocklace {
-        Some(handle) => (handle.dag_height().await, handle.block_count().await, true),
+        Some(handle) => {
+            let (dag_height, block_count) = state.lace_counts(handle);
+            (dag_height, block_count, true)
+        }
         None => (0, 0, false),
     };
     // CAN THIS NODE STILL FINALIZE? Measured from the members that are actually
@@ -3255,41 +3266,29 @@ async fn get_status(State(state): State<NodeState>) -> Json<StatusResponse> {
         None => None,
     };
 
-    let s = state.read().await;
-
-    // Check store accessibility.
-    let store_ok = s.store.latest_attested_root().is_ok();
-
-    let latest_height = s
-        .store
-        .latest_attested_root()
-        .ok()
-        .flatten()
-        .map(|r| r.height)
-        .unwrap_or(0);
     // F-8: only surface the aggregate private-activity counters when an operator
     // has explicitly opted in (`DREGG_STATUS_EXPOSE_COUNTS=1`). Otherwise the
     // public, unauthenticated `/status` MUST NOT disclose how many credentials
     // have been revoked or how many shielded notes exist — those are a private-
     // activity-volume oracle. Default = omitted.
     let expose_counts = status_exposes_private_counts();
-    let revocation_count = if expose_counts {
-        Some(s.store.revocation_count().unwrap_or(0))
-    } else {
-        None
-    };
-    let note_count = if expose_counts {
-        Some(s.store.note_count().unwrap_or(0))
-    } else {
-        None
-    };
-    let peer_count = s.peers.len();
+    let store = Arc::clone(&snapshot.store);
+    // `store_ok` is whether the store answers at all.
+    let (store_ok, latest_height, revocation_count, note_count) =
+        tokio::task::spawn_blocking(move || {
+            let latest = store.latest_attested_root();
+            (
+                latest.is_ok(),
+                latest.ok().flatten().map(|r| r.height).unwrap_or(0),
+                expose_counts.then(|| store.revocation_count().unwrap_or(0)),
+                expose_counts.then(|| store.note_count().unwrap_or(0)),
+            )
+        })
+        .await
+        .unwrap_or((false, 0, None, None));
+    let peer_count = snapshot.peer_count;
 
-    let federation_mode = if s.solo_consensus.as_ref().is_some_and(|s| s.is_solo) {
-        "solo".to_string()
-    } else {
-        "full".to_string()
-    };
+    let federation_mode = if snapshot.solo { "solo" } else { "full" }.to_string();
 
     // Liveness: store reachable + consensus task running + DAG has produced at
     // least one real block. block_count > 0 (rather than dag_height > 0) so a
@@ -3323,8 +3322,8 @@ async fn get_status(State(state): State<NodeState>) -> Json<StatusResponse> {
     let turn_finality_lagging = consensus_live.then(|| turn_finality_lagging(&facts));
     let healthy = status_healthy(facts);
 
-    let lean_producer = s.lean_producer_enabled;
-    let full_turn_proving = s.full_turn_proving_enabled;
+    let lean_producer = snapshot.lean_producer;
+    let full_turn_proving = snapshot.full_turn_proving;
     let async_proving = state
         .prove_pool()
         .await
@@ -3366,16 +3365,16 @@ async fn get_status(State(state): State<NodeState>) -> Json<StatusResponse> {
         revocation_count,
         note_count,
         federation_mode,
-        public_key: hex_encode(&s.cclerk.public_key().0),
-        executor_federation_id: hex_encode(&crate::executor_setup::federation_id_for_executor(&s)),
-        coordination_fee_exempt: s.coordination_fee_exempt,
+        public_key: hex_encode(&snapshot.public_key),
+        executor_federation_id: hex_encode(&snapshot.executor_federation_id),
+        coordination_fee_exempt: snapshot.coordination_fee_exempt,
         coordination_exempt_ceiling: dregg_turn::ComputronCosts::default()
             .coordination_exempt_ceiling,
         state_producer,
         lean_producer,
         full_turn_proving,
         async_proving,
-        force_prove_all: s.force_prove_all || s.full_turn_proving_enabled,
+        force_prove_all: snapshot.force_prove_all || snapshot.full_turn_proving,
         consensus_order: order_tally.last_source.to_string(),
         consensus_order_budget_ms: crate::blocklace_sync::verified_order_ffi_timeout().as_millis()
             as u64,
@@ -11881,6 +11880,56 @@ mod tests {
             assert_eq!(info.num_finalized_roots, all.len());
         }
         assert_eq!((latest.height, all.len()), (11, 4));
+    }
+
+    /// `/status` and `/health` answer while a finalized turn holds the state
+    /// write lock and a block insert holds the lace write lock. Before the
+    /// status snapshot both probes queued behind those locks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_answers_while_the_state_and_lace_locks_are_held() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = NodeState::new(tmp.path(), vec![]).expect("node state");
+        {
+            let mut s = state.write().await;
+            let sk = s.cclerk.gossip_signing_key().to_bytes();
+            s.solo_consensus = Some(dregg_federation::solo::SoloConsensusState::new(sk));
+        }
+        let handle = crate::blocklace_sync::run_blocklace_sync_with_policy(
+            state.clone(),
+            0,
+            true,
+            100,
+            10_000,
+            50,
+            2_000,
+            0,
+            None,
+            dregg_blocklace::finality::ConsensusTimePolicyV1::new(1_700_000_000),
+        )
+        .await
+        .expect("solo blocklace handle");
+        state.set_blocklace(handle.clone()).await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let app = router(state.clone(), false, recorder.handle());
+        let (status, open) = get_json(&app, "/status").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let state_guard = state.write().await;
+        let lace_guard = handle.lace.write().await;
+        for path in ["/status", "/health"] {
+            let (status, body) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), get_json(&app, path))
+                    .await
+                    .expect("a probe must not wait on the state or lace lock");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["consensus_live"], true);
+            assert_eq!(body["federation_mode"], "solo");
+            assert_eq!(body["public_key"], open["public_key"]);
+            assert_eq!(body["block_count"], open["block_count"]);
+        }
+        drop(lace_guard);
+        drop(state_guard);
     }
 
     async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
