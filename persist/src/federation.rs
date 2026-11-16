@@ -691,16 +691,25 @@ impl PersistentStore {
     /// The highest-height attested root and the number of stored roots, read
     /// in ONE transaction without decoding any other row.
     ///
-    /// Equal to `(all_attested_roots().max_by_key(height), all_attested_roots().len())`
-    /// but O(log n): redb orders the `u64` keys, so the last entry is the
-    /// highest height. Reads the table itself rather than
+    /// On a well-formed table, equal to the full scan's maximum height and
+    /// length, but O(log n): redb orders the `u64` keys, and writers key each
+    /// root by its height. This is not a historical integrity audit: unlike
+    /// `all_attested_roots`, corrupt older values are not decoded and still
+    /// count. A corrupt last value or mismatched last height is an error; an
+    /// empty table returns `(None, 0)`. Reads the table itself rather than
     /// `META_LATEST_ROOT_HEIGHT`, so a pruned or legacy store cannot make the
     /// two disagree.
     pub fn attested_root_summary(&self) -> Result<(Option<StoredAttestedRoot>, u64)> {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(tables::ATTESTED_ROOTS)?;
         let latest = match table.last()? {
-            Some((_, value)) => Some(postcard::from_bytes(value.value())?),
+            Some((height, value)) => {
+                let root: StoredAttestedRoot = postcard::from_bytes(value.value())?;
+                if root.height != height.value() {
+                    return Err(StoreError::Integrity("attested root height key mismatch".into()));
+                }
+                Some(root)
+            }
             None => None,
         };
         Ok((latest, table.len()?))

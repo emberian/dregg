@@ -928,6 +928,10 @@ pub struct JoinProgress {
 pub struct BlocklaceHandle {
     /// The local blocklace (with signing key, equivocation detection, finality).
     pub lace: Arc<RwLock<Blocklace>>,
+    /// Last observed counts for this handle, shared by its clones. Keeping the
+    /// cache here prevents a status request holding an old handle from reading
+    /// or overwriting a replacement handle's counts.
+    cached_counts: Arc<LaceCountsCache>,
     /// Constitution manager tracking participants and membership amendments.
     pub constitution: Arc<RwLock<ConstitutionManager>>,
     /// The gossip network for broadcasting messages.
@@ -1121,6 +1125,65 @@ pub struct BlockView {
     pub finality_round: Option<u64>,
 }
 
+/// Serialize sampling with publication, including samples taken by concurrent
+/// status requests. Each consensus handle owns one cache, shared by its clones.
+#[derive(Default)]
+struct LaceCountsCache(std::sync::Mutex<(u64, usize)>);
+
+impl LaceCountsCache {
+    fn observe(&self, sample: impl FnOnce() -> Option<(u64, usize)>) -> (u64, usize) {
+        let mut cached = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fresh) = sample() {
+            *cached = fresh;
+        }
+        *cached
+    }
+}
+
+#[cfg(test)]
+mod lace_counts_cache_tests {
+    use super::LaceCountsCache;
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn observations_cannot_overtake_publication_or_cross_handle_caches() {
+        let old = Arc::new(LaceCountsCache::default());
+        let current = Arc::new(LaceCountsCache::default());
+        assert_eq!(old.observe(|| None), (0, 0));
+        current.observe(|| Some((90, 120)));
+        let (sampled_tx, sampled_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = Arc::clone(&old);
+            let delayed = scope.spawn(move || {
+                reader.observe(|| {
+                    sampled_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                    Some((3, 5))
+                })
+            });
+            sampled_rx.recv().unwrap();
+            // A newer reader cannot publish between this observation and its
+            // publication, even though the lace itself may already be free.
+            let publication_is_locked = old.0.try_lock().is_err();
+            // Replacing the handle cannot contaminate the old reader or vice versa.
+            let current_counts = current.observe(|| None);
+            resume_tx.send(()).unwrap();
+            assert_eq!(delayed.join().unwrap(), (3, 5));
+            assert!(publication_is_locked);
+            assert_eq!(current_counts, (90, 120));
+        });
+        let clone = Arc::clone(&old);
+        assert_eq!(clone.observe(|| None), (3, 5));
+        assert_eq!(clone.observe(|| Some((4, 6))), (4, 6));
+        assert_eq!(old.observe(|| None), (4, 6));
+        assert_eq!(current.observe(|| None), (90, 120));
+    }
+}
+
 impl BlocklaceHandle {
     /// Snapshot every block in the local blocklace as a list of [`BlockView`]s,
     /// sorted by (seq, creator) so the result is a deterministic, height-ordered
@@ -1207,12 +1270,20 @@ impl BlocklaceHandle {
 
     /// `(dag_height, block_count)` under one lace read.
     pub async fn lace_counts(&self) -> (u64, usize) {
-        Self::counts_of(&*self.lace.read().await)
+        let lace = self.lace.read().await;
+        self.cached_counts.observe(|| Some(Self::counts_of(&lace)))
     }
 
     /// [`Self::lace_counts`] only if the lace lock is free right now.
     pub fn try_lace_counts(&self) -> Option<(u64, usize)> {
         self.lace.try_read().ok().map(|lace| Self::counts_of(&lace))
+    }
+
+    /// Fresh counts if the lace is available, otherwise this handle's last
+    /// observation. Serialize observation AND publication so a delayed reader
+    /// cannot overwrite newer counts after releasing its lace read lock.
+    pub fn cached_lace_counts(&self) -> (u64, usize) {
+        self.cached_counts.observe(|| self.try_lace_counts())
     }
 
     fn counts_of(lace: &Blocklace) -> (u64, usize) {
@@ -5269,6 +5340,7 @@ pub(crate) async fn run_blocklace_sync_with_membership_policy(
 
     let handle = BlocklaceHandle {
         lace: lace.clone(),
+        cached_counts: Arc::new(LaceCountsCache::default()),
         constitution: constitution_handle.clone(),
         gossip: gossip.clone(),
         topic: topic.clone(),
@@ -17516,6 +17588,7 @@ mod tests {
         );
         BlocklaceHandle {
             lace: Arc::new(RwLock::new(blocklace)),
+            cached_counts: Arc::new(LaceCountsCache::default()),
             constitution: Arc::new(RwLock::new(constitution)),
             gossip,
             topic,

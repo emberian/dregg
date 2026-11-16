@@ -216,12 +216,9 @@ pub struct NodeState {
     /// deliberately not persisted, so a restart ends every open session rather than reviving a
     /// key from disk.
     dark_clearing: Arc<RwLock<crate::dark_clearing_service::NodeDarkClearing>>,
-    /// What `/status` reads from [`NodeStateInner`], refreshed as every state
-    /// write guard is released, so a probe never waits on the state lock.
+    /// What `/status` reads from [`NodeStateInner`], seeded at construction and
+    /// refreshed on normal write-guard release, so probes never wait on that lock.
     status: Arc<Mutex<Option<StatusSnapshot>>>,
-    /// The last `(dag_height, block_count)` read from the blocklace, served
-    /// when the lace lock is busy.
-    lace_counts: Arc<Mutex<Option<(u64, usize)>>>,
 }
 
 /// The `/status` inputs held by [`NodeStateInner`]. Every field is cheap to
@@ -257,8 +254,9 @@ impl StatusSnapshot {
     }
 }
 
-/// The state write guard. Releasing it refreshes the [`StatusSnapshot`] while
-/// the lock is still held, so the snapshot never runs ahead of the state.
+/// The state write guard. Normal release refreshes the [`StatusSnapshot`] while
+/// the lock is still held. Unwinding keeps the last completed snapshot: a panic
+/// may have interrupted a mutation. This does not roll back the inner state.
 pub struct NodeStateWriteGuard<'a> {
     guard: tokio::sync::RwLockWriteGuard<'a, NodeStateInner>,
     status: &'a Mutex<Option<StatusSnapshot>>,
@@ -279,6 +277,9 @@ impl std::ops::DerefMut for NodeStateWriteGuard<'_> {
 
 impl Drop for NodeStateWriteGuard<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         let snapshot = StatusSnapshot::of(&self.guard);
         *self
             .status
@@ -1668,7 +1669,6 @@ impl NodeState {
                 crate::dark_clearing_service::NodeDarkClearing::new(),
             )),
             status: Arc::new(Mutex::new(None)),
-            lace_counts: Arc::new(Mutex::new(None)),
         }
         .seed_status())
     }
@@ -1869,7 +1869,6 @@ impl NodeState {
                 crate::dark_clearing_service::NodeDarkClearing::new(),
             )),
             status: Arc::new(Mutex::new(None)),
-            lace_counts: Arc::new(Mutex::new(None)),
         }
         .seed_status())
     }
@@ -1916,8 +1915,8 @@ impl NodeState {
         self
     }
 
-    /// The `/status` inputs as of the last released state write, without
-    /// touching the state lock.
+    /// The `/status` inputs as of construction or the last normally released
+    /// state write, without touching the state lock.
     pub fn status_snapshot(&self) -> Option<StatusSnapshot> {
         self.status
             .lock()
@@ -1928,15 +1927,7 @@ impl NodeState {
     /// `(dag_height, block_count)` of `handle`'s lace: read fresh when the lace
     /// lock is free, else the last value read, so a probe never waits on it.
     pub fn lace_counts(&self, handle: &crate::blocklace_sync::BlocklaceHandle) -> (u64, usize) {
-        let fresh = handle.try_lace_counts();
-        let mut cached = self
-            .lace_counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if fresh.is_some() {
-            *cached = fresh;
-        }
-        cached.unwrap_or_default()
+        handle.cached_lace_counts()
     }
 
     /// Get the current cipherclerk status.
@@ -2380,11 +2371,7 @@ impl NodeState {
 
     /// Set the blocklace consensus handle.
     pub async fn set_blocklace(&self, handle: crate::blocklace_sync::BlocklaceHandle) {
-        let counts = handle.lace_counts().await;
-        *self
-            .lace_counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(counts);
+        handle.lace_counts().await;
         let mut s = self.write().await;
         s.blocklace_handle = Some(handle);
     }

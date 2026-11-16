@@ -1024,11 +1024,18 @@ fn authenticate_rows(
     rows: &[FaithfulNoteRootEnvelopeV1],
     authenticate: &(impl Fn(&FaithfulNoteRootEnvelopeV1) -> bool + Sync),
 ) -> Vec<bool> {
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    authenticate_rows_with_workers(rows, authenticate, workers)
+}
+
+fn authenticate_rows_with_workers(
+    rows: &[FaithfulNoteRootEnvelopeV1],
+    authenticate: &(impl Fn(&FaithfulNoteRootEnvelopeV1) -> bool + Sync),
+    workers: usize,
+) -> Vec<bool> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(rows.len());
+    let workers = workers.max(1).min(rows.len());
     if workers <= 1 {
         let mut verdicts = vec![false; rows.len()];
         for (verdict, row) in verdicts.iter_mut().zip(rows) {
@@ -1053,6 +1060,11 @@ fn authenticate_rows(
                     if i > first_failure.load(Ordering::Acquire) {
                         break;
                     }
+                    // `next` gives each index to exactly one worker. Equality
+                    // with first_failure cannot occur here: only this worker
+                    // could publish a failure at i, and hasn't checked it yet.
+                    // Thus >= would also be correct. A stale load only does
+                    // extra work; it cannot skip any earlier row.
                     if authenticate(&rows[i]) {
                         verdicts[i].store(true, Ordering::Release);
                     } else {
@@ -1062,6 +1074,9 @@ fn authenticate_rows(
             });
         }
     });
+    // Scope joins every worker before these non-atomic reads. If a worker
+    // panics, scope still joins all workers, then propagates the panic: no
+    // incomplete verdict vector can be returned as an authenticated history.
     verdicts.into_iter().map(AtomicBool::into_inner).collect()
 }
 
@@ -1867,6 +1882,185 @@ mod tests {
             .load_faithful_note_root_history_with(expected, |_| true)
             .unwrap_err();
         assert_ne!(refusal.to_string(), authentication.to_string());
+    }
+
+    #[test]
+    fn parallel_authentication_boundaries_and_earlier_in_flight_failure() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let (tree, anchor) = empty_anchor();
+        let row = planned(&tree, &anchor, 1, &[]);
+        let calls = AtomicUsize::new(0);
+        for workers in [1, 4] {
+            let auth = |_: &FaithfulNoteRootEnvelopeV1| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                true
+            };
+            assert!(authenticate_rows_with_workers(&[], &auth, workers).is_empty());
+            assert_eq!(
+                authenticate_rows_with_workers(std::slice::from_ref(&row), &auth, workers),
+                vec![true]
+            );
+            assert_eq!(
+                authenticate_rows_with_workers(std::slice::from_ref(&row), &|_| false, workers),
+                vec![false]
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        let rows: Vec<_> = (1..=4)
+            .map(|block| planned(&tree, &anchor, block, &[]))
+            .collect();
+        let barrier = Barrier::new(2);
+        let checked = AtomicUsize::new(0);
+        let verdicts = authenticate_rows_with_workers(
+            &rows,
+            &|row| {
+                let block = row.record.block_id[0];
+                checked.fetch_or(1 << block, Ordering::Relaxed);
+                if block <= 2 {
+                    // Both earlier rows are in flight when row 2 fails. Row 1
+                    // must still finish and publish its own earlier failure.
+                    barrier.wait();
+                    return false;
+                }
+                true
+            },
+            2,
+        );
+        assert_eq!(&verdicts[..2], &[false, false]);
+        assert_eq!(checked.load(Ordering::Relaxed) & 0b110, 0b110);
+    }
+
+    #[test]
+    fn parallel_authentication_joins_workers_before_propagating_a_panic() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+        let (tree, anchor) = empty_anchor();
+        let rows: Vec<_> = (1..=2)
+            .map(|block| planned(&tree, &anchor, block, &[]))
+            .collect();
+        let barrier = Barrier::new(2);
+        let finished = AtomicBool::new(false);
+        let panic = std::panic::catch_unwind(|| {
+            authenticate_rows_with_workers(
+                &rows,
+                &|row| {
+                    barrier.wait();
+                    if row.record.block_id[0] == 1 {
+                        panic!("authentication worker panic");
+                    }
+                    finished.store(true, Ordering::Release);
+                    true
+                },
+                2,
+            )
+        });
+        assert!(panic.is_err());
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn parallel_replay_preserves_decode_key_authentication_and_structure_precedence() {
+        let store = PersistentStore::open_in_memory().unwrap();
+        let (tree, anchor) = empty_anchor();
+        store
+            .initialize_faithful_note_root_history(&anchor)
+            .unwrap();
+        let empty = store.faithful_note_root_expectation().unwrap().unwrap();
+        assert!(
+            store
+                .load_faithful_note_root_history_with(empty, |_| panic!("no rows"))
+                .unwrap()
+                .envelopes()
+                .is_empty()
+        );
+        let mut head = anchor;
+        let mut rows = Vec::new();
+        for block in 1..=4 {
+            let row = planned(&tree, &head, block, &[]);
+            store.append_faithful_note_root_verified(&row).unwrap();
+            head = row.record.to_anchor();
+            rows.push(row);
+            if block == 1 {
+                let expected = store.faithful_note_root_expectation().unwrap().unwrap();
+                assert_eq!(
+                    store
+                        .load_faithful_note_root_history_with(expected, |_| true)
+                        .unwrap()
+                        .envelopes()
+                        .len(),
+                    1
+                );
+                assert!(
+                    store
+                        .load_faithful_note_root_history_with(expected, |_| false)
+                        .is_err()
+                );
+            }
+        }
+        let expected = store.faithful_note_root_expectation().unwrap().unwrap();
+        let replace = |index: usize, bytes: &[u8]| {
+            let write = store.db.begin_write().unwrap();
+            write
+                .open_table(tables::FAITHFUL_NOTE_ROOT_HISTORY)
+                .unwrap()
+                .insert(rows[index].record.height, bytes)
+                .unwrap();
+            write.commit().unwrap();
+        };
+        // Both a codec error and a valid envelope under the wrong height key
+        // must decide before any authentication at this row or later rows.
+        for corrupt in [vec![0xFF; 3], rows[3].to_bytes().unwrap()] {
+            replace(1, &corrupt);
+            let expected_error = store
+                .load_faithful_note_root_history_with(expected, |_| true)
+                .unwrap_err()
+                .to_string();
+            let actual = store
+                .load_faithful_note_root_history_with(expected, |row| {
+                    assert!(row.record.height < rows[1].record.height);
+                    row.record.height != rows[3].record.height
+                })
+                .unwrap_err();
+            assert_eq!(actual.to_string(), expected_error);
+            let actual = store
+                .load_faithful_note_root_history_with(expected, |_| false)
+                .unwrap_err();
+            assert_eq!(
+                actual.to_string(),
+                integrity(FaithfulNoteRootHistoryError::AuthenticationFailed).to_string()
+            );
+        }
+        replace(1, &rows[1].to_bytes().unwrap());
+        // A structurally wrong first row outranks a later authentication
+        // failure; at the same row, authentication is checked first.
+        let mut wrong = rows[0].clone();
+        wrong.record.session_id = tag(99);
+        replace(0, &wrong.to_bytes().unwrap());
+        let structural = store
+            .load_faithful_note_root_history_with(expected, |_| true)
+            .unwrap_err()
+            .to_string();
+        let actual = store
+            .load_faithful_note_root_history_with(expected, |row| {
+                row.record.height != rows[1].record.height
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(actual, structural);
+        let actual = store
+            .load_faithful_note_root_history_with(expected, |_| false)
+            .unwrap_err();
+        assert_eq!(
+            actual.to_string(),
+            integrity(FaithfulNoteRootHistoryError::AuthenticationFailed).to_string()
+        );
     }
 
     #[test]

@@ -8047,7 +8047,9 @@ async fn get_block_by_height(
 
 /// Build the `/api/federations` listing. Only the latest root and the root
 /// count are needed, so this reads those two (O(log n)) instead of decoding
-/// every attested root under the state read lock.
+/// every attested root under the state read lock. Historical corruption is
+/// outside this summary's scope; an unreadable latest row retains the empty
+/// listing fallback used by the former full scan.
 fn federation_infos(s: &crate::state::NodeStateInner) -> Vec<FederationInfo> {
     let (latest_root, root_count) = s.store.attested_root_summary().unwrap_or_default();
     let latest_height = latest_root.as_ref().map(|r| r.height).unwrap_or(0);
@@ -11880,6 +11882,105 @@ mod tests {
             assert_eq!(info.num_finalized_roots, all.len());
         }
         assert_eq!((latest.height, all.len()), (11, 4));
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_is_seeded_before_the_first_write_for_both_constructors() {
+        for restored_key in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let peers = vec!["test-peer".to_string()];
+            let state = if restored_key {
+                NodeState::with_cclerk(tmp.path(), peers, [0x71; 32]).unwrap()
+            } else {
+                NodeState::new(tmp.path(), peers).unwrap()
+            };
+            let initial = state.status_snapshot().expect("seeded by constructor");
+            let (pool, _jobs) = crate::prove_pool::ProvePool::capture_jobs();
+            state.set_prove_pool(pool).await;
+            // No write guard has yet been dropped. The probe must use the
+            // constructor's snapshot, including while this first writer waits.
+            let s = state.write().await;
+            let Json(status) =
+                tokio::time::timeout(Duration::from_secs(2), get_status(State(state.clone())))
+                    .await
+                    .expect("initial status must not wait for the state lock");
+            assert_eq!(status.peer_count, s.peers.len());
+            assert_eq!(status.public_key, hex_encode(&s.cclerk.public_key().0));
+            assert_eq!(
+                status.executor_federation_id,
+                hex_encode(&crate::executor_setup::federation_id_for_executor(&s))
+            );
+            assert_eq!(status.lean_producer, s.lean_producer_enabled);
+            assert_eq!(status.full_turn_proving, s.full_turn_proving_enabled);
+            assert_eq!(
+                status.force_prove_all,
+                s.force_prove_all || s.full_turn_proving_enabled
+            );
+            assert_eq!(status.coordination_fee_exempt, s.coordination_fee_exempt);
+            assert!(status.async_proving, "pool lives outside NodeStateInner");
+            assert_eq!(status.federation_mode, "full");
+            assert!(!status.consensus_live);
+            assert_eq!((status.dag_height, status.block_count), (0, 0));
+            assert_eq!(initial.public_key, s.cclerk.public_key().0);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_keeps_completed_state_when_a_writer_panics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = NodeState::new(tmp.path(), vec![]).unwrap();
+        let before = state.status_snapshot().unwrap();
+        let writer = state.clone();
+        let panic = tokio::spawn(async move {
+            let mut s = writer.write().await;
+            s.peers.push("unfinished-peer".into());
+            s.force_prove_all = true;
+            s.coordination_fee_exempt = true;
+            s.federation_configured = true;
+            s.federation_id = [0x42; 32];
+            panic!("interrupted state mutation");
+        })
+        .await
+        .unwrap_err();
+        assert!(panic.is_panic());
+        let Json(status) = get_status(State(state.clone())).await;
+        assert_eq!(status.peer_count, before.peer_count);
+        assert_eq!(
+            status.force_prove_all,
+            before.force_prove_all || before.full_turn_proving
+        );
+        assert_eq!(
+            status.coordination_fee_exempt,
+            before.coordination_fee_exempt
+        );
+        assert_eq!(
+            status.executor_federation_id,
+            hex_encode(&before.executor_federation_id)
+        );
+        // Tokio's lock isn't poisoned and the guard isn't a rollback. Repair
+        // the interrupted mutation, then a normal release publishes again.
+        {
+            let mut s = tokio::time::timeout(Duration::from_secs(2), state.write())
+                .await
+                .expect("unwinding releases the state lock");
+            s.peers.clear();
+            s.force_prove_all = false;
+            s.coordination_fee_exempt = false;
+            s.federation_configured = false;
+            s.federation_id = [0; 32];
+            s.full_turn_proving_enabled = true;
+        }
+        let Json(status) = get_status(State(state.clone())).await;
+        assert!(status.full_turn_proving);
+        assert!(
+            status.force_prove_all,
+            "full proving implies force-prove-all"
+        );
+        assert!(!status.async_proving);
+        assert_eq!(
+            status.executor_federation_id,
+            hex_encode(&before.executor_federation_id)
+        );
     }
 
     /// `/status` and `/health` answer while a finalized turn holds the state

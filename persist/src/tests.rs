@@ -1292,6 +1292,34 @@ fn attested_root_summary_matches_full_scan_without_decoding_it() {
 }
 
 #[test]
+fn attested_root_summary_rejects_corrupt_or_miskeyed_last_row() {
+    let store = new_store();
+    // Exercise numeric rather than bytewise key ordering.
+    for height in [256, 1, 255, 65_536] {
+        store
+            .store_attested_root(&sample_attested_root(height))
+            .unwrap();
+    }
+    assert_eq!(
+        store.attested_root_summary().unwrap().0.unwrap().height,
+        65_536
+    );
+    for bytes in [
+        vec![0xFF; 3],
+        postcard::to_stdvec(&sample_attested_root(1)).unwrap(),
+    ] {
+        let write = store.db.begin_write().unwrap();
+        write
+            .open_table(crate::tables::ATTESTED_ROOTS)
+            .unwrap()
+            .insert(65_536, bytes.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        assert!(store.attested_root_summary().is_err());
+    }
+}
+
+#[test]
 fn attested_root_all_ordered() {
     let store = new_store();
 
