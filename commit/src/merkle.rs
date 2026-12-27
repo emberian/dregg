@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use crate::hash::{EMPTY_LEAF, HASH_ARITY, empty_hash_at_depth, hash_leaf, hash_node};
 
@@ -42,19 +43,17 @@ pub struct MerkleProof {
 
 /// A non-membership proof: proves a key is absent from the tree.
 ///
-/// This works by showing the two adjacent leaves that bracket the absent key,
-/// together with their membership proofs and their positions in the sorted
-/// leaf ordering. The verifier checks that the positions are adjacent
-/// (right_pos == left_pos + 1) to prevent an attacker from choosing
-/// non-adjacent neighbors to falsely prove non-membership of a key that
-/// IS in the tree.
+/// This works by showing the leaves on either side of the absent key with their
+/// membership proofs. The verifier reads from the siblings on those paths that
+/// no other leaf lies between them. The positions and `tree_size` are stated by
+/// the prover and are not evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonMembershipProof {
     /// The key being proved absent.
     pub absent_key: [u8; 32],
-    /// The leaf just before the absent key (if any), with its sorted position.
+    /// The leaf just before the absent key (if any), with its stated sorted position.
     pub left_neighbor: Option<(u64, [u8; 32], MerkleProof)>,
-    /// The leaf just after the absent key (if any), with its sorted position.
+    /// The leaf just after the absent key (if any), with its stated sorted position.
     pub right_neighbor: Option<(u64, [u8; 32], MerkleProof)>,
     /// Total number of leaves in the tree at proof generation time.
     pub tree_size: u64,
@@ -311,20 +310,15 @@ impl MerkleTree {
 
     /// Verify a non-membership proof against a given root.
     ///
-    /// Checks:
-    /// 1. Both neighbors (if present) have valid membership proofs against the root.
-    /// 2. Left < absent_key < right (lexicographic ordering).
-    /// 3. Left and right are adjacent in the sorted leaf set (right_pos == left_pos + 1),
-    ///    preventing an attacker from choosing non-adjacent leaves to falsely prove
-    ///    non-membership of a key that IS in the tree.
+    /// Each neighbor must be a member on the path its own hash addresses, lie on
+    /// its side of `absent_key`, and not hold the key in its collision bucket.
+    /// Every tree position between the two paths (before the right one if there
+    /// is no left neighbor, after the left one if there is no right neighbor)
+    /// must be empty, as shown by the siblings, which the root binds. The stated
+    /// positions are ignored, and `tree_size` is read only for the empty tree.
     ///
-    /// # Security Note
-    ///
-    /// Non-membership proof security relies on the Merkle root binding the sorted
-    /// ordering of leaves. The prover's claimed positions are trusted given valid
-    /// membership proofs for the neighbors. A stronger construction would have each
-    /// leaf commit to its position via a linked-list structure, but this is acceptable
-    /// for the current scale where the Merkle root provides binding.
+    /// Only `proof.absent_key` is proved absent: the caller must check that it is
+    /// the key it asked about.
     pub fn verify_non_membership(root: &[u8; 32], proof: &NonMembershipProof) -> bool {
         // At least one neighbor must exist (unless tree is empty and root is empty root).
         let empty_root = empty_hash_at_depth(TREE_DEPTH);
@@ -333,71 +327,44 @@ impl MerkleTree {
             return *root == empty_root && proof.tree_size == 0;
         }
 
-        let mut left_pos: Option<u64> = None;
-        let mut right_pos: Option<u64> = None;
-
-        // Verify each neighbor's membership proof.
-        if let Some((pos, ref left_hash, ref mp)) = proof.left_neighbor {
-            if !Self::verify_membership(root, mp) {
-                return false;
-            }
-            // The neighbor hash in the proof must match the proof's leaf_hash.
-            if mp.leaf_hash != *left_hash {
-                return false;
-            }
-            // Left neighbor's FULL hash must be lexicographically less than the absent key.
-            if *left_hash >= proof.absent_key {
-                return false;
-            }
-            left_pos = Some(pos);
+        let holds = |(_, hash, mp): &(u64, [u8; 32], MerkleProof)| {
+            mp.leaf_hash == *hash
+                && mp.path_indices == key_to_path_leaf_to_root(path_key(hash))
+                && !mp.bucket_siblings.contains(&proof.absent_key)
+                && Self::verify_membership(root, mp)
+        };
+        let left = proof.left_neighbor.as_ref();
+        let right = proof.right_neighbor.as_ref();
+        if left.is_some_and(|n| n.1 >= proof.absent_key || !holds(n))
+            || right.is_some_and(|n| n.1 <= proof.absent_key || !holds(n))
+        {
+            return false;
         }
 
-        if let Some((pos, ref right_hash, ref mp)) = proof.right_neighbor {
-            if !Self::verify_membership(root, mp) {
-                return false;
+        match (left, right) {
+            (Some((_, _, l)), Some((_, _, r))) => {
+                // The highest level at which the two paths differ. If none, both
+                // are in one bucket and no position lies between them.
+                let Some(fork) = (0..TREE_DEPTH)
+                    .rev()
+                    .find(|&i| l.path_indices[i] != r.path_indices[i])
+                else {
+                    return true;
+                };
+                let between = l.path_indices[fork] as usize + 1..r.path_indices[fork] as usize;
+                children_empty(l, fork, between)
+                    && (0..fork).all(|i| {
+                        children_empty(l, i, l.path_indices[i] as usize + 1..HASH_ARITY)
+                            && children_empty(r, i, 0..r.path_indices[i] as usize)
+                    })
             }
-            // The neighbor hash in the proof must match the proof's leaf_hash.
-            if mp.leaf_hash != *right_hash {
-                return false;
+            (Some((_, _, l)), None) => (0..TREE_DEPTH)
+                .all(|i| children_empty(l, i, l.path_indices[i] as usize + 1..HASH_ARITY)),
+            (None, Some((_, _, r))) => {
+                (0..TREE_DEPTH).all(|i| children_empty(r, i, 0..r.path_indices[i] as usize))
             }
-            // Right neighbor's FULL hash must be lexicographically greater than the absent key.
-            if *right_hash <= proof.absent_key {
-                return false;
-            }
-            right_pos = Some(pos);
+            (None, None) => unreachable!("handled above"),
         }
-
-        // Verify adjacency: left and right must be immediate neighbors in the
-        // sorted leaf ordering. This prevents an attacker from proving non-membership
-        // of an element that IS in the tree by choosing non-adjacent neighbors.
-        match (left_pos, right_pos) {
-            (Some(l), Some(r)) => {
-                // Both neighbors present: they must be adjacent (no leaves between them).
-                if r != l + 1 {
-                    return false;
-                }
-            }
-            (None, Some(r)) => {
-                // No left neighbor: the right neighbor must be at position 0
-                // (the absent key would be before all leaves).
-                if r != 0 {
-                    return false;
-                }
-            }
-            (Some(l), None) => {
-                // No right neighbor: the left neighbor must be the last leaf
-                // (the absent key would be after all leaves).
-                if proof.tree_size == 0 || l != proof.tree_size - 1 {
-                    return false;
-                }
-            }
-            (None, None) => {
-                // Already handled above (empty tree case).
-                unreachable!()
-            }
-        }
-
-        true
     }
 
     /// Compute the root from scratch.
@@ -597,6 +564,16 @@ impl Default for MerkleTree {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether every child in `range`, other than the path's own, is an empty
+/// subtree at `level` (0 = leaf level). `proof` must have verified.
+fn children_empty(proof: &MerkleProof, level: usize, range: Range<usize>) -> bool {
+    let own = proof.path_indices[level] as usize;
+    let empty = empty_hash_at_depth(level);
+    range
+        .filter(|&i| i != own)
+        .all(|i| proof.siblings[level][i - usize::from(i > own)] == empty)
 }
 
 /// Extract the path key from a leaf hash: the first 8 bytes as a big-endian u64.
@@ -920,5 +897,88 @@ mod tests {
         let proof_b = tree.membership_proof_hash(&hash_b).unwrap();
         assert!(!proof_b.bucket_siblings.is_empty());
         assert!(MerkleTree::verify_membership(&root, &proof_b));
+    }
+
+    /// A hash whose tree position is `key`; `tail` separates bucket members.
+    fn at(key: u64, tail: u8) -> [u8; 32] {
+        let mut hash = prefix_to_hash_lo(key);
+        hash[31] = tail;
+        hash
+    }
+
+    /// Positions that part at low, middle and root levels, and a three-leaf bucket.
+    fn spread() -> Vec<[u8; 32]> {
+        let mut leaves: Vec<[u8; 32]> = (0..12u8).map(|i| hash_leaf(&[i])).collect();
+        leaves.extend([1, 2, 6, 9, 1 << 40, u64::MAX - 1].map(|key| at(key, 4)));
+        leaves.extend([at(6, 2), at(6, 8)]);
+        leaves.sort();
+        leaves
+    }
+
+    fn tree_of(leaves: &[[u8; 32]]) -> MerkleTree {
+        let mut tree = MerkleTree::new();
+        for leaf in leaves {
+            tree.insert_hash(*leaf);
+        }
+        tree
+    }
+
+    #[test]
+    fn non_membership_accepts_every_honest_gap() {
+        let all = spread();
+        for size in 0..=all.len() {
+            // Both ends of the list, so each leaf is first and last in some tree.
+            for leaves in [&all[..size], &all[all.len() - size..]] {
+                let mut tree = tree_of(leaves);
+                let root = tree.root();
+                let mut keys = vec![[0u8; 32], [0xFF; 32], at(6, 0), at(6, 5), at(6, 9)];
+                for leaf in &all {
+                    let mut below = *leaf;
+                    below[31] = below[31].wrapping_sub(1);
+                    let mut above = *leaf;
+                    above[31] = above[31].wrapping_add(1);
+                    keys.extend([*leaf, below, above]);
+                }
+                for key in keys.iter().filter(|k| !leaves.contains(k)) {
+                    let proof = tree.non_membership_proof_hash(key).unwrap();
+                    assert!(MerkleTree::verify_non_membership(&root, &proof));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_membership_does_not_believe_stated_places_or_size() {
+        let leaves = spread();
+        let mut tree = tree_of(&leaves);
+        let root = tree.root();
+        let shown = |i: usize, place: u64| {
+            let proof = tree.membership_proof_hash(&leaves[i]).unwrap();
+            Some((place, leaves[i], proof))
+        };
+        let refused = |absent_key, left_neighbor, right_neighbor, tree_size| {
+            let proof = NonMembershipProof {
+                absent_key,
+                left_neighbor,
+                right_neighbor,
+                tree_size,
+            };
+            !MerkleTree::verify_non_membership(&root, &proof)
+        };
+        let last = leaves.len() - 1;
+        for i in 1..last {
+            let key = leaves[i];
+            assert!(
+                refused(key, shown(i - 1, 0), shown(i + 1, 1), 2),
+                "skipped {i}"
+            );
+            assert!(refused(key, shown(i - 1, 0), None, 1), "called last {i}");
+            assert!(refused(key, None, shown(i + 1, 0), 1), "called first {i}");
+        }
+        assert!(refused(leaves[0], None, shown(1, 0), 1), "first leaf");
+        assert!(
+            refused(leaves[last], shown(last - 1, 0), None, 1),
+            "last leaf"
+        );
     }
 }
