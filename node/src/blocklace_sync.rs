@@ -3849,8 +3849,24 @@ impl BlocklaceHandle {
                 ));
             }
         }
+        self.check_join_key(state, &proposal_block).await?;
         self.cast_approval_vote(state, proposal_block).await;
         Ok(())
+    }
+
+    /// [`VoteCollector::check_key_unused`](crate::finalization_votes::VoteCollector::check_key_unused)
+    /// for an open `Join`, on the key that would be enrolled if it passes.
+    async fn check_join_key(&self, state: &NodeState, proposal: &BlockId) -> Result<(), String> {
+        let constitution = self.constitution.read().await;
+        let node_id = match constitution.votes.get_proposal(proposal) {
+            Some(MembershipProposal::Join { node_key, .. }) => *node_key,
+            _ => return Ok(()),
+        };
+        drop(constitution);
+        let Some(key) = state.read().await.ml_dsa_key_for(&node_id).cloned() else {
+            return Ok(());
+        };
+        self.votes.read().await.check_key_unused(&node_id, &key)
     }
 
     /// The live membership picture for the operator surface
@@ -4064,6 +4080,9 @@ impl BlocklaceHandle {
                     );
                 }
             };
+            let votes = self.votes.read().await;
+            votes.check_key_unused(&node_id, &ml_dsa)?;
+            drop(votes);
             MembershipAction::Join {
                 node_id,
                 ml_dsa_pubkey: dregg_blocklace::pq::MlDsaPublicKey(ml_dsa.0),
@@ -5332,11 +5351,22 @@ pub(crate) async fn run_blocklace_sync_with_membership_policy(
             l.enroll_pq(hybrid, ml_dsa);
         }
     }
-    let votes = Arc::new(RwLock::new(crate::finalization_votes::VoteCollector::new(
+    let collector = crate::finalization_votes::VoteCollector::new(
         participants.iter().copied(),
         pq_committee,
         quorum_threshold,
-    )));
+    );
+    if let Some(reason) = participants.iter().find_map(|member| {
+        let key = collector.pq_key(member)?;
+        collector.check_key_unused(member, key).err()
+    }) {
+        warn!(
+            %reason,
+            "two committee members share one ML-DSA-65 key. Both votes still count; replace one \
+             of the two members by one with its own key"
+        );
+    }
+    let votes = Arc::new(RwLock::new(collector));
 
     let handle = BlocklaceHandle {
         lace: lace.clone(),
@@ -19761,6 +19791,98 @@ mod tests {
         drop((follow_tmp, normal_tmp));
     }
 
+    /// A committee of four, enrolled as at boot; the handle is the first member's.
+    async fn committee_of_four() -> (
+        tempfile::TempDir,
+        crate::state::NodeState,
+        BlocklaceHandle,
+        Vec<[u8; 32]>,
+    ) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let members: Vec<_> = (0xA1..=0xA4u8)
+            .map(|seed| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+            .collect();
+        let (tmp, state) = committed_state_for(&members).await;
+        let eds: Vec<[u8; 32]> = members
+            .iter()
+            .map(|k| k.verifying_key().to_bytes())
+            .collect();
+        let handle = test_handle_for_signer(members[0].clone(), eds.clone()).await;
+        let enrolled = pq_committee_for_participants(&state, &eds).await;
+        let mut votes = handle.votes.write().await;
+        votes.set_committee(eds.clone(), enrolled);
+        drop(votes);
+        (tmp, state, handle, eds)
+    }
+
+    /// Two candidates: one with an ML-DSA key of its own, one with the key of the
+    /// second member of [`committee_of_four`].
+    fn own_and_shared() -> [([u8; 32], dregg_federation::frost::MlDsaPublicKey); 2] {
+        [(0xB1u8, 0xB1u8), (0xB2, 0xA2)].map(|(ed, pq)| {
+            let ed = ed25519_dalek::SigningKey::from_bytes(&[ed; 32]);
+            let pq = dregg_federation::frost::MlDsaSigningKey::from_seed(&[pq; 32]).0;
+            (ed.verifying_key().to_bytes(), pq)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_join_with_another_members_ml_dsa_key_is_not_proposed() {
+        let (_tmp, state, handle, _) = committee_of_four().await;
+        let mut results = Vec::new();
+        for (node_id, ml_dsa_pubkey) in own_and_shared() {
+            let request = PendingJoinRequest {
+                node_id,
+                ml_dsa_pubkey,
+                from: "127.0.0.1:1".parse().unwrap(),
+                first_seen: std::time::Instant::now(),
+                proposed: None,
+            };
+            handle.pending_joins.write().await.insert(node_id, request);
+            results.push(handle.propose_membership(&state, node_id, true).await);
+        }
+        assert!(results[0].is_ok(), "own key: {results:?}");
+        assert!(results[1].is_err(), "shared key: {results:?}");
+    }
+
+    /// Not approved here, automatically or by hand. But the Join is a finalized
+    /// block: when the other members pass it, this node follows as before.
+    #[tokio::test]
+    async fn a_join_with_another_members_ml_dsa_key_is_not_approved_but_is_followed() {
+        let (_tmp, state, mut handle, eds) = committee_of_four().await;
+        handle.auto_approve_joins = true;
+        let joins = [BlockId([1; 32]), BlockId([2; 32])];
+        for (block, (node_id, key)) in joins.into_iter().zip(own_and_shared()) {
+            let join = MembershipAction::Join {
+                node_id,
+                ml_dsa_pubkey: dregg_blocklace::pq::MlDsaPublicKey(key.0),
+            };
+            execute_finalized_membership(&state, &handle, block, eds[1], &join).await;
+        }
+        let approve = |proposal_block| MembershipAction::Approve { proposal_block };
+        let authored = handle.lace.read().await.all_blocks();
+        let approves = |join| {
+            let action = approve(join);
+            let vote = Payload::MembershipVote { action };
+            authored.iter().any(|block| block.payload == vote)
+        };
+        assert!(approves(joins[0]), "own key: approved automatically");
+        assert!(!approves(joins[1]), "shared key: approved automatically");
+        assert!(handle.approve_membership(&state, joins[1]).await.is_err());
+
+        for voter in [eds[2], eds[3]] {
+            let block = BlockId(voter);
+            execute_finalized_membership(&state, &handle, block, voter, &approve(joins[1])).await;
+        }
+        let passed = handle
+            .constitution
+            .read()
+            .await
+            .current
+            .participants
+            .clone();
+        assert!(passed.contains(&own_and_shared()[1].0));
+    }
+
     // The expected message names the BIND specifically, not just "refusing to
     // start": every other early exit in this function now panics too, so a bare
     // "refusing to start" match would pass on a fixture that never reached the bind
@@ -21014,7 +21136,11 @@ async fn execute_finalized_membership(
                 let we_are_participant = constitution.current.is_participant(&handle.self_key);
                 drop(constitution);
 
-                if we_are_participant {
+                let key_unused = handle.check_join_key(state, &block_id).await;
+                if let Err(reason) = &key_unused {
+                    warn!(proposal = %block_id, %reason, "join proposal NOT auto-approved");
+                }
+                if we_are_participant && key_unused.is_ok() {
                     handle.cast_approval_vote(state, block_id).await;
                     info!(
                         proposal = %block_id,
