@@ -100,8 +100,7 @@ impl RevocationTree {
         if self.revoked.contains(token_id) {
             return None;
         }
-        let leaf_data = token_id_to_leaf_data(token_id);
-        let leaf_hash = hash_leaf(&leaf_data);
+        let leaf_hash = token_id_to_key(token_id);
         self.tree.non_membership_proof_hash(&leaf_hash)
     }
 
@@ -111,13 +110,15 @@ impl RevocationTree {
         Self::verify_non_membership_against_root(&root, token_id, proof)
     }
 
-    /// Verify a non-membership proof against a specific root (static method).
+    /// Verify a non-membership proof for `token_id` against a specific root
+    /// (static method).
     pub fn verify_non_membership_against_root(
         root: &[u8; 32],
-        _token_id: &str,
+        token_id: &str,
         proof: &NonMembershipProof,
     ) -> bool {
-        MerkleTree::verify_non_membership(root, proof)
+        proof.absent_key == token_id_to_key(token_id)
+            && MerkleTree::verify_non_membership(root, proof)
     }
 
     /// Check if a token is in the tree using the Merkle tree directly.
@@ -171,6 +172,9 @@ impl RevocationVerifier {
     /// Verify a revocation proof: confirm that the token is NOT in the
     /// revocation tree as of the attested root.
     ///
+    /// The token is the one named in `proof.token_id`; the caller compares
+    /// that name with the token in hand.
+    ///
     /// Checks, in order:
     /// 1. **Cryptographic.** The attested root carries a valid quorum of
     ///    signatures from the trusted committee over its canonical preimage
@@ -182,7 +186,7 @@ impl RevocationVerifier {
     ///    it first rejects `quorum_signatures.len() < threshold`, then verifies
     ///    each signature against a committee-member key.)
     /// 2. The non-membership proof is valid against the now-trusted
-    ///    `merkle_root`.
+    ///    `merkle_root`, and is for `proof.token_id`.
     ///
     /// A count-only quorum check (`has_quorum`) MUST NOT be used here: it would
     /// accept threshold-many unverified `(key, signature)` pairs over a
@@ -204,15 +208,21 @@ impl RevocationVerifier {
 
         // Check 2: non-membership proof is valid against the committee-attested
         // (now trusted) root.
-        let nm_valid = MerkleTree::verify_non_membership(
+        let nm_valid = RevocationTree::verify_non_membership_against_root(
             &proof.attested_root.merkle_root,
+            &proof.token_id,
             &proof.non_membership,
         );
 
         if !nm_valid {
+            let reason = if proof.non_membership.absent_key != token_id_to_key(&proof.token_id) {
+                "Non-membership proof is for another token"
+            } else {
+                "Non-membership proof invalid against attested root"
+            };
             return RevocationVerification {
                 valid: false,
-                reason: "Non-membership proof invalid against attested root".to_string(),
+                reason: reason.to_string(),
                 signatures_present: proof.attested_root.quorum_signatures.len(),
                 signatures_required: proof.attested_root.threshold,
             };
@@ -264,6 +274,11 @@ pub struct RevocationVerification {
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/// The tree key of a token ID: what a non-membership proof for it names.
+fn token_id_to_key(token_id: &str) -> [u8; 32] {
+    hash_leaf(&token_id_to_leaf_data(token_id))
+}
 
 /// Convert a token ID to the leaf data that gets inserted into the Merkle tree.
 /// We hash the token ID string to get a fixed-size leaf.
@@ -544,5 +559,33 @@ mod tests {
             "a genuine committee-signed root with a real non-membership proof MUST be accepted, got: {}",
             result.reason,
         );
+    }
+
+    #[test]
+    fn proof_for_another_token_is_refused() {
+        let mut tree = RevocationTree::new();
+        tree.revoke("revoked-token");
+        let root_hash = tree.root();
+
+        let committee: Vec<(SigningKey, PublicKey)> = (0..3).map(|_| generate_keypair()).collect();
+        let verifier = RevocationVerifier::new(committee.iter().map(|(_, pk)| *pk).collect());
+        let attested = signed_attested_root(root_hash, &committee, 2);
+
+        let mut proof = RevocationVerifier::build_proof(&tree, &attested, "valid-token")
+            .expect("valid-token is not revoked");
+        proof.token_id = "revoked-token".to_string();
+
+        let result = verifier.verify(&proof);
+        assert!(
+            !result.valid,
+            "accepted another token's proof: {}",
+            result.reason
+        );
+        assert!(result.reason.contains("another token"), "{}", result.reason);
+        assert!(!RevocationTree::verify_non_membership_against_root(
+            &root_hash,
+            "revoked-token",
+            &proof.non_membership,
+        ));
     }
 }

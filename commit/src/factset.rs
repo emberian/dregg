@@ -130,12 +130,11 @@ impl FactSet {
         MerkleTree::verify_membership(root, proof)
     }
 
-    /// Verify a non-membership proof against a root.
-    pub fn verify_non_membership(
-        root: &[u8; 32],
-        _fact: &Fact,
-        proof: &NonMembershipProof,
-    ) -> bool {
+    /// Verify a non-membership proof for `fact` against a root.
+    pub fn verify_non_membership(root: &[u8; 32], fact: &Fact, proof: &NonMembershipProof) -> bool {
+        if proof.absent_key != hash_leaf(&fact.to_bytes()) {
+            return false;
+        }
         MerkleTree::verify_non_membership(root, proof)
     }
 
@@ -292,6 +291,17 @@ mod tests {
         let root = fs.root();
         let proof = fs.non_membership_proof(&absent).unwrap();
         assert!(FactSet::verify_non_membership(&root, &absent, &proof));
+    }
+
+    #[test]
+    fn non_membership_proof_for_another_fact_is_refused() {
+        let mut fs = FactSet::new();
+        let present = make_fact("a", 1);
+        fs.insert(present);
+
+        let root = fs.root();
+        let proof = fs.non_membership_proof(&make_fact("c", 3)).unwrap();
+        assert!(!FactSet::verify_non_membership(&root, &present, &proof));
     }
 
     #[test]
