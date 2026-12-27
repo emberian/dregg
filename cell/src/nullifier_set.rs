@@ -531,6 +531,13 @@ impl NullifierSet {
             return false;
         }
 
+        // A neighbor and its opening come together.
+        if proof.left_neighbor.is_some() != proof.left_membership_proof.is_some()
+            || proof.right_neighbor.is_some() != proof.right_membership_proof.is_some()
+        {
+            return false;
+        }
+
         // Check ordering: left < absent < right.
         if let Some(left) = &proof.left_neighbor
             && left.0 >= proof.absent.0
@@ -573,15 +580,22 @@ impl NullifierSet {
             }
         }
 
-        // Verify adjacency: left and right neighbors must be at consecutive indices.
-        if let (Some(left_proof), Some(right_proof)) =
-            (&proof.left_membership_proof, &proof.right_membership_proof)
-            && right_proof.index != left_proof.index + 1
-        {
-            return false;
+        // The openings must leave no place for another leaf beside `absent`.
+        match (&proof.left_membership_proof, &proof.right_membership_proof) {
+            (Some(left), Some(right)) => left.index.checked_add(1) == Some(right.index),
+            (None, Some(right)) => right.index == 0,
+            // The last leaf: wherever its path is a left child, the sibling is padding.
+            (Some(left), None) => {
+                let mut index = left.index;
+                left.siblings.iter().all(|sibling| {
+                    let is_edge = !index.is_multiple_of(2) || *sibling == [0u8; 32];
+                    index /= 2;
+                    is_edge
+                })
+            }
+            // No neighbor at all is right only for the empty set.
+            (None, None) => *root == [0u8; 32],
         }
-
-        true
     }
 }
 
@@ -669,6 +683,67 @@ mod tests {
         let proof = set.prove_non_membership(&absent).unwrap();
         let root = set.root();
         assert!(NullifierSet::verify_non_membership(&proof, &root));
+    }
+
+    fn every_other_key(count: u8) -> NullifierSet {
+        let mut set = NullifierSet::new();
+        for i in 0..count {
+            set.insert(Nullifier([2 * i + 2; 32]), make_value(i)).unwrap();
+        }
+        set
+    }
+
+    #[test]
+    fn non_membership_verifies_in_every_gap_of_small_sets() {
+        for count in 0..=17 {
+            let set = every_other_key(count);
+            for i in 0..=count {
+                let proof = set.prove_non_membership(&Nullifier([2 * i + 1; 32])).unwrap();
+                assert!(
+                    NullifierSet::verify_non_membership(&proof, &set.root()),
+                    "set of {count}, gap {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_membership_without_neighbors_needs_the_empty_set() {
+        let set = every_other_key(3);
+        let spent = Nullifier([4; 32]);
+        let mut proof = NullifierSet::new().prove_non_membership(&spent).unwrap();
+        proof.root = set.root();
+        assert!(!NullifierSet::verify_non_membership(&proof, &set.root()));
+    }
+
+    #[test]
+    fn non_membership_with_one_neighbor_needs_the_edge_of_the_tree() {
+        let set = every_other_key(5);
+        let sorted = set.sorted_vec();
+        let honest = set.prove_non_membership(&Nullifier([1; 32])).unwrap();
+        for (left, right) in [(Some(1), None), (None, Some(3))] {
+            let mut proof = honest.clone();
+            proof.absent = sorted[2];
+            proof.left_neighbor = left.map(|i| sorted[i]);
+            proof.right_neighbor = right.map(|i| sorted[i]);
+            proof.left_membership_proof =
+                left.map(|i| set.prove_membership_from_sorted(&sorted, i));
+            proof.right_membership_proof =
+                right.map(|i| set.prove_membership_from_sorted(&sorted, i));
+            assert!(!NullifierSet::verify_non_membership(&proof, &set.root()));
+        }
+    }
+
+    #[test]
+    fn non_membership_opening_needs_its_neighbor() {
+        let set = every_other_key(3);
+        let honest = set.prove_non_membership(&Nullifier([3; 32])).unwrap();
+        let mut proof = honest.clone();
+        proof.left_neighbor = None;
+        assert!(!NullifierSet::verify_non_membership(&proof, &set.root()));
+        let mut proof = honest;
+        proof.right_neighbor = None;
+        assert!(!NullifierSet::verify_non_membership(&proof, &set.root()));
     }
 
     #[test]
