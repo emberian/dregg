@@ -1241,6 +1241,23 @@ fn parse_flags(argv: Vec<String>) -> Result<Flags> {
                 eprintln!("{USAGE}");
                 std::process::exit(0);
             }
+            "--" => {
+                f.rest.extend(it.by_ref());
+                break;
+            }
+            // An unknown option is refused: as a payload word it would be
+            // signed and posted on-chain, and `--token=VALUE` carries a secret.
+            // Only the option's name is echoed, never what follows it.
+            other if other.starts_with("--") => {
+                let name: String = other
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+                    .collect();
+                return Err(err(format!(
+                    "unknown option {name}. An option's value is the next word; put -- before \
+                     payload words that begin with --, or use --payload-file"
+                )));
+            }
             other => f.rest.push(other.to_string()),
         }
     }
@@ -1255,7 +1272,8 @@ const USAGE: &str = "dregg-client-sign: commit CLIENT-SIGNED turns to a dregg no
        [--witness-out FILE] (PAYLOAD... | --payload-file FILE)\n\
        ensure at least N computrons, then commit ONE hybrid-signed EmitEvent; payload\n\
        rides in the signed turn (memo + event data words). --witness-out writes the\n\
-       signed turn bytes (FILE must not exist): the witness verify-anchor checks\n\
+       signed turn bytes (FILE must not exist): the witness verify-anchor checks.\n\
+       An unknown --option is refused; every word after -- is payload\n\
   daemon --socket PATH --batch-window-ms N [--max-batch K] [--profile P] [--topic S]\n\
        accept JSON lines {id, topic, digest} (digest hex32); journal retries by id\n\
   mint-bearer --expires UNIX [--agent HEX | --profile P] [--topic S] [--token-file F]\n\
@@ -3519,6 +3537,35 @@ mod tests {
             "the help must carry the deprecation"
         );
         assert!(USAGE.contains("--passphrase-fd N"));
+    }
+
+    #[test]
+    fn a_secret_joined_to_its_option_is_refused_without_being_echoed() {
+        for word in ["--token=pineapple", "--passphrase=pineapple"] {
+            let e = match parse_flags(["hello", word].map(String::from).to_vec()) {
+                Ok(f) => panic!("refused, not payload: {} words", f.rest.len()),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                !e.contains("pineapple"),
+                "the refusal echoed the value: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn double_dash_ends_the_options() {
+        let argv = ["--topic", "t", "--", "--verbose", "--token", "word"];
+        let f = parse_flags(argv.map(String::from).to_vec()).unwrap();
+        assert_eq!(f.topic, "t");
+        assert_eq!(f.rest, ["--verbose", "--token", "word"]);
+    }
+
+    #[test]
+    fn an_ordinary_payload_is_taken_as_written() {
+        let argv = ["hello", "-", "a=b", "x--y"];
+        let f = parse_flags(argv.map(String::from).to_vec()).unwrap();
+        assert_eq!(f.rest, argv);
     }
 
     #[test]
