@@ -247,6 +247,15 @@ pub fn reroll_committee(
             }
             continue;
         }
+        let mut same_key = committee.iter().filter(|c| c.ml_dsa == m.ml_dsa);
+        if let (Some(_), Some(holder)) = (&m.ml_dsa, same_key.next()) {
+            return Err(format!(
+                "the ML-DSA key given for validator {} is already the key of validator {}; every \
+                 validator needs a key of its own",
+                hex32(&m.ed),
+                hex32(&holder.ed)
+            ));
+        }
         committee.push(m.clone());
         added_any = true;
     }
@@ -1169,6 +1178,19 @@ mod tests {
         let (_, ed_only_pk) = keypair();
         let e = reroll_committee(&[hybrid], &[ed_member(ed_only_pk)], 0).unwrap_err();
         assert!(e.contains("mixed committee"), "{e}");
+    }
+
+    #[test]
+    fn reroll_refuses_a_new_member_with_an_ml_dsa_key_already_in_the_committee() {
+        let member = |ed: u8, pq: u8| CommitteeMember {
+            ml_dsa: hybrid_member([pq; 32]).ml_dsa,
+            ..hybrid_member([ed; 32])
+        };
+        let shared = reroll_committee(&[member(1, 1), member(2, 2)], &[member(3, 2)], 0);
+        assert!(shared.is_err(), "member 3 has the key of member 2");
+        // A committee that already has such a pair can still add a member.
+        let existing = [member(1, 1), member(2, 1)];
+        assert!(reroll_committee(&existing, &[member(3, 3)], 0).is_ok());
     }
 
     #[test]

@@ -731,6 +731,27 @@ impl VoteCollector {
         self.pq_committee.get(member)
     }
 
+    /// `Err` if a member other than `node_id` is enrolled with `key`: two members
+    /// with one ML-DSA key are two voters by their ed25519 keys, but only one by
+    /// their post-quantum keys.
+    ///
+    /// Asked before THIS node proposes or approves a Join. It is not asked where a
+    /// finalized Join is executed or a vote is counted: nodes with and without the
+    /// check agree on every block, and a committee that already has such a pair
+    /// keeps its quorum.
+    pub fn check_key_unused(&self, node_id: &[u8; 32], key: &MlDsaPublicKey) -> Result<(), String> {
+        let mut others = self.committee.iter().filter(|member| *member != node_id);
+        match others.find(|member| self.pq_key(member) == Some(key)) {
+            None => Ok(()),
+            Some(holder) => Err(format!(
+                "the ML-DSA-65 key of {} is already enrolled for member {}; every member needs \
+                 a key of its own",
+                dregg_types::hex_encode(node_id),
+                dregg_types::hex_encode(holder)
+            )),
+        }
+    }
+
     /// The quorum threshold this collector enforces.
     pub fn quorum_threshold(&self) -> usize {
         self.quorum_threshold
@@ -1506,6 +1527,26 @@ mod tests {
         let o3 = col.record(&signed_vote(3, blk, FinalityLevel::Ordered, TEST_ROOT));
         assert_eq!(o3, RecordOutcome::ReachedQuorum { distinct_votes: 3 });
         assert!(col.is_consensus_attested(&blk));
+    }
+
+    /// Votes are counted by member, also when two members already have one ML-DSA key.
+    /// Counting that pair once would leave 3 members short of their quorum of 3.
+    #[test]
+    fn a_committee_that_already_shares_an_ml_dsa_key_still_reaches_quorum() {
+        for n in [3u8, 4, 5, 7] {
+            let (committee, mut pq) = committee_of(&(1..=n).collect::<Vec<_>>());
+            pq.insert(committee[1], pq_keypair(1).0);
+            let quorum = dregg_blocklace::ordering::supermajority_threshold(n as usize);
+            let mut col = VoteCollector::new(committee, pq, quorum);
+            let blk = BlockId([n; 32]);
+            for seed in 1..=quorum as u8 {
+                let (sk, pq) = (keypair(seed), pq_keypair(if seed == 2 { 1 } else { seed }));
+                let level = FinalityLevel::Ordered;
+                let vote = FinalizationVote::sign(&sk, &pq.1, blk, level, TEST_ROOT, TEST_STREAM);
+                col.record(&vote.unwrap());
+            }
+            assert!(col.is_consensus_attested(&blk), "{n} members");
+        }
     }
 
     #[test]
